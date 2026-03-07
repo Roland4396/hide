@@ -25,6 +25,9 @@ const defaultSettings = {
     limiter_messageLimit: 20,
 };
 
+// 仅用于标记“由 hide 插件自动隐藏”的消息，避免覆盖手动隐藏修改
+const AUTO_HIDE_MARK_KEY = "hide_helper_auto_hidden";
+
 // 缓存上下文
 let cachedContext = null;
 
@@ -106,6 +109,34 @@ function getCurrentEntityId() {
     }
     console.debug(`[${extensionName} DEBUG] Could not determine entityId from context.`);
     return null; // 无法确定实体
+}
+
+function getMessageExtra(message) {
+    if (!message || typeof message !== 'object') return null;
+    if (!message.extra || typeof message.extra !== 'object' || Array.isArray(message.extra)) {
+        message.extra = {};
+    }
+    return message.extra;
+}
+
+function isAutoHiddenByPlugin(message) {
+    return !!(message && message.extra && message.extra[AUTO_HIDE_MARK_KEY] === true);
+}
+
+function setAutoHiddenByPlugin(message) {
+    if (!message || typeof message !== 'object') return;
+    const extra = getMessageExtra(message);
+    if (extra) {
+        extra[AUTO_HIDE_MARK_KEY] = true;
+    }
+    message.is_system = true;
+}
+
+function clearAutoHiddenByPluginMark(message) {
+    if (!message || typeof message !== 'object' || !message.extra || typeof message.extra !== 'object') return;
+    if (Object.prototype.hasOwnProperty.call(message.extra, AUTO_HIDE_MARK_KEY)) {
+        delete message.extra[AUTO_HIDE_MARK_KEY];
+    }
 }
 
 // 运行数据迁移 (从旧位置到新的全局位置)
@@ -791,7 +822,9 @@ async function runIncrementalHideCheck() {
         if (toHideIncrementally.length > 0) {
             console.log(`[${extensionName}] Incrementally hiding messages: Indices [${toHideIncrementally.join(', ')}]`);
             console.debug(`[${extensionName} DEBUG] runIncrementalHideCheck: Updating chat array data...`);
-            toHideIncrementally.forEach(idx => { if (chat[idx]) chat[idx].is_system = true; });
+            toHideIncrementally.forEach(idx => {
+                if (chat[idx]) setAutoHiddenByPlugin(chat[idx]);
+            });
             console.debug(`[${extensionName} DEBUG] runIncrementalHideCheck: Chat array data updated.`);
 
             try {
@@ -877,14 +910,20 @@ async function runFullHideCheck() {
 
         if (shouldBeHidden && !isCurrentlyHidden) {
             console.debug(`[${extensionName} DEBUG] runFullHideCheck: Index ${i} should be hidden but isn't. Marking to hide.`);
-            msg.is_system = true;
+            setAutoHiddenByPlugin(msg);
             toHide.push(i);
             changed = true;
         } else if (!shouldBeHidden && isCurrentlyHidden) {
-            console.debug(`[${extensionName} DEBUG] runFullHideCheck: Index ${i} should be shown but is hidden. Marking to show.`);
-            msg.is_system = false;
-            toShow.push(i);
-            changed = true;
+            // 仅恢复由 hide 插件自动隐藏的消息，避免覆盖用户/其他插件手动隐藏
+            if (isAutoHiddenByPlugin(msg)) {
+                console.debug(`[${extensionName} DEBUG] runFullHideCheck: Index ${i} was auto hidden by plugin and should be shown. Marking to show.`);
+                msg.is_system = false;
+                clearAutoHiddenByPluginMark(msg);
+                toShow.push(i);
+                changed = true;
+            } else {
+                console.debug(`[${extensionName} DEBUG] runFullHideCheck: Index ${i} is hidden but not auto hidden by plugin. Keeping hidden to avoid overwrite.`);
+            }
         }
     }
     console.log(`[${extensionName}] runFullHideCheck: Diff calculation done. Changes needed: ${changed}. To hide: ${toHide.length}, To show: ${toShow.length}.`);
@@ -912,6 +951,28 @@ async function runFullHideCheck() {
         }
     } else {
          console.log(`[${extensionName}] runFullHideCheck: No changes needed in chat data or DOM based on current settings.`);
+    }
+
+    // 无论数据是否变更，都强制同步当前已渲染 DOM 的隐藏状态，修复重绘后状态漂移
+    try {
+        const messageElements = $('#chat .mes[mesid]');
+        messageElements.each(function() {
+            const $mes = $(this);
+            const mesId = Number.parseInt($mes.attr('mesid'), 10);
+            if (!Number.isFinite(mesId) || mesId < 0 || mesId >= currentChatLength) {
+                return;
+            }
+
+            const msg = chat[mesId];
+            if (!msg) return;
+
+            // 手动隐藏（非插件标记）优先保留；其余由当前 hideLastN 规则决定
+            const keepManualHidden = msg.is_system === true && !isAutoHiddenByPlugin(msg);
+            const shouldHideInDom = keepManualHidden || mesId < visibleStart;
+            $mes.attr('is_system', shouldHideInDom ? 'true' : 'false');
+        });
+    } catch (error) {
+        console.error(`[${extensionName}] Error forcing DOM sync in full check:`, error);
     }
 
     console.log(`[${extensionName}] runFullHideCheck: Checking if settings need saving. lastProcessedLength=${settings.lastProcessedLength}, currentChatLength=${currentChatLength}, userConfigured=${settings.userConfigured}`);
@@ -959,18 +1020,23 @@ async function unhideAllMessages() {
     console.log(`[${extensionName}] Unhide all: Chat length is ${chatLength}.`);
 
     const toShow = [];
-    console.log(`[${extensionName}] Unhide all: Scanning chat for hidden messages...`);
+    console.log(`[${extensionName}] Unhide all: Scanning chat for auto-hidden messages...`);
     for (let i = 0; i < chatLength; i++) {
-        if (chat[i] && chat[i].is_system === true) {
-            console.debug(`[${extensionName} DEBUG] Unhide all: Found hidden message at index ${i}. Marking to show.`);
+        if (chat[i] && chat[i].is_system === true && isAutoHiddenByPlugin(chat[i])) {
+            console.debug(`[${extensionName} DEBUG] Unhide all: Found plugin-auto-hidden message at index ${i}. Marking to show.`);
             toShow.push(i);
         }
     }
-    console.log(`[${extensionName}] Unhide all: Found ${toShow.length} messages to unhide.`);
+    console.log(`[${extensionName}] Unhide all: Found ${toShow.length} auto-hidden messages to unhide.`);
 
     if (toShow.length > 0) {
         console.log(`[${extensionName}] Unhide all: Updating chat array data...`);
-        toShow.forEach(idx => { if (chat[idx]) chat[idx].is_system = false; });
+        toShow.forEach(idx => {
+            if (chat[idx]) {
+                chat[idx].is_system = false;
+                clearAutoHiddenByPluginMark(chat[idx]);
+            }
+        });
         console.log(`[${extensionName}] Unhide all: Chat data updated.`);
         try {
             console.log(`[${extensionName}] Unhide all: Updating DOM...`);
@@ -984,7 +1050,7 @@ async function unhideAllMessages() {
             console.error(`[${extensionName}] Error updating DOM when unhiding all:`, error);
         }
     } else {
-        console.log(`[${extensionName}] Unhide all: No hidden messages found to change.`);
+        console.log(`[${extensionName}] Unhide all: No plugin-auto-hidden messages found to change.`);
     }
 
     console.log(`[${extensionName}] Unhide all: Saving hide setting as 0.`);
@@ -1213,6 +1279,9 @@ function setupEventListeners() {
         // 立即应用或移除限制
         if (settings.limiter_isEnabled) {
             limiter_applyLimit();
+            if (extension_settings[extensionName]?.enabled) {
+                runFullHideCheckDebounced();
+            }
         } else {
             // Manually trigger a reload if limiter was active
             if ($('#chat').attr('data-limiter-active')) {
@@ -1232,13 +1301,12 @@ function setupEventListeners() {
 
         updateCurrentHideSettingsDisplay(); // 更新所有UI
 
-        // 协同执行: 1. Hide数据处理 -> 2. Limiter视图渲染
-        if (extension_settings[extensionName]?.enabled) {
-            runFullHideCheck(); // 立即执行，非防抖，确保数据最新
-        }
-        // 增加全局开关判断
+        // 协同执行顺序：先 limiter 重绘，再 hide 强制同步，避免重绘覆盖隐藏状态
         if (extension_settings[extensionName]?.enabled && extension_settings[extensionName]?.limiter_isEnabled) {
             limiter_applyLimit();
+        }
+        if (extension_settings[extensionName]?.enabled) {
+            runFullHideCheckDebounced();
         }
     });
 
@@ -1257,12 +1325,12 @@ function setupEventListeners() {
 
     eventSource.on(event_types.MESSAGE_DELETED, () => {
         console.log(`[${extensionName}] Event received: ${event_types.MESSAGE_DELETED}`);
-        if (extension_settings[extensionName]?.enabled) {
-            runFullHideCheckDebounced();
-        }
-        // 增加全局开关判断
+        // 删除后先处理 limiter 的增量补位，再做一次 hide 全量同步
         if (extension_settings[extensionName]?.enabled && extension_settings[extensionName]?.limiter_isEnabled) {
             limiter_handleDeletedMessage();
+        }
+        if (extension_settings[extensionName]?.enabled) {
+            runFullHideCheckDebounced();
         }
     });
 
